@@ -2,6 +2,10 @@ import argparse
 from tqdm import tqdm
 import random
 import os
+from sklearn.mixture import GaussianMixture
+from gpu_pca import IncrementalPCAonGPU as IncrementalPCA
+import numpy as np
+import pickle
 
 import torch
 from torch.utils.data import DataLoader
@@ -22,8 +26,8 @@ PATCH_PADDING = 0
 
 def main(args):
     # 初始化模型
-    model = VQVAE(3, LATENT_DIM, num_embeddings=512)
-    # model = VanillaVAE(3, LATENT_DIM)
+    # model = VQVAE(3, LATENT_DIM, num_embeddings=512)
+    model = VanillaVAE(3, LATENT_DIM)
 
     # 初始化优化器
     optimizer = Adam(model.parameters(), lr=args.lr)
@@ -88,10 +92,10 @@ def main(args):
             # 对图像进行分块
             images = patch(images, PATCH_SIZE, PATCH_STRIDE, PATCH_PADDING).to(args.device)
 
-            recon_batch, quantized_encoding, _, vq_loss = model(images)
-            # recon_batch, z, _, mu, log_var = model(images)
-            loss = criterion(recon_batch, images, vq_loss)
-            # loss = criterion(recon_batch, images, mu, log_var, M_N=0.00025)
+            # recon_batch, quantized_encoding, vq_loss = model(images)
+            recon_batch, z, mu, log_var = model(images)
+            # loss = criterion(recon_batch, images, vq_loss)
+            loss = criterion(recon_batch, images, mu, log_var, M_N=0.00025)
             
             optimizer.zero_grad()
             loss['loss'].backward()
@@ -107,10 +111,10 @@ def main(args):
         for i, (images, meta) in enumerate(pbar):
             images = patch(images, PATCH_SIZE, PATCH_STRIDE, PATCH_PADDING).to(args.device)
 
-            recon_batch, quantized_encoding, _, vq_loss = model(images)
-            # recon_batch, z, _, mu, log_var = model(images)
-            loss = criterion(recon_batch, images, vq_loss)
-            # loss = criterion(recon_batch, images, mu, log_var, M_N=0.00025)
+            # recon_batch, quantized_encoding, vq_loss = model(images)
+            recon_batch, z, mu, log_var = model(images)
+            # loss = criterion(recon_batch, images, vq_loss)
+            loss = criterion(recon_batch, images, mu, log_var, M_N=0.00025)
             
             avg_val_loss = avg_val_loss * (i / (i + 1)) + loss['Reconstruction_Loss'].item() / (i + 1)
 
@@ -127,11 +131,10 @@ def main(args):
             "epoch": epoch + 1,
             "model_state_dict": model.state_dict(),
         }, f"{args.log_dir}/last.pt")
-    
-    torch.save({
-        "model_state_dict": model.state_dict(),
-    }, args.save_path)
 
+    torch.save({
+        "model_state_dict": model.state_dict()
+    }, args.save_path)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="训练VAE模型")

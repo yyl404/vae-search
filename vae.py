@@ -125,7 +125,7 @@ class VanillaVAE(nn.Module):
     def forward(self, input: Tensor, **kwargs) -> List[Tensor]:
         mu, log_var = self.encode(input)
         z = self.reparameterize(mu, log_var)
-        return  [self.decode(z), z, input, mu, log_var]
+        return  [self.decode(z), z, mu, log_var]
 
     def loss_function(self,
                       *args,
@@ -365,7 +365,7 @@ class VQVAE(nn.Module):
     def forward(self, input: Tensor, **kwargs) -> List[Tensor]:
         encoding = self.encode(input)[0]
         quantized_encoding, vq_loss = self.vq_layer(encoding)
-        return [self.decode(quantized_encoding), quantized_encoding, input, vq_loss]
+        return [self.decode(quantized_encoding), quantized_encoding, vq_loss]
 
     def loss_function(self,
                       *args,

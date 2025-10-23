@@ -3,7 +3,7 @@ import os
 import cv2
 import numpy as np
 from tqdm import tqdm
-
+import pickle
 import matplotlib.pyplot as plt
 
 import torch
@@ -80,6 +80,50 @@ def detect_anomaly(recon_image, image, threshold):
     recon_loss_patch_level = recon_loss.flatten(1).mean(1) # [((H-K+2P)/S+1)*((W-K+2P)/S+1)]
     anomaly = (recon_loss_patch_level > threshold).int()
     return anomaly, recon_loss, recon_loss_patch_level
+
+
+def detect_anomaly_gmm(mu, gmm, pca, threshold):
+    """
+    mu: [((H-K+2P)/S+1)*((W-K+2P)/S+1) x D]
+    gmm: GaussianMixture
+    pca: IncrementalPCA
+    计算mu在gmm中的对数似然，若小于阈值，则认为该区域为异常区域
+    返回：
+        anomaly: [((H-K+2P)/S+1)*((W-K+2P)/S+1)]
+        anomaly_score: [((H-K+2P)/S+1)*((W-K+2P)/S+1)]
+    """
+    with torch.no_grad():
+        log_likelihood = gmm.score_samples(pca.transform(mu).cpu().numpy())  # 对数似然
+        anomaly_score = -log_likelihood  # 越大越异常
+        anomaly = (anomaly_score > threshold).astype(np.int32)
+        return torch.from_numpy(anomaly), torch.from_numpy(anomaly_score)
+
+
+def detect_anomaly_kldv(mu, log_var, threshold):
+    """
+    mu: [((H-K+2P)/S+1)*((W-K+2P)/S+1) x D]
+    log_var: [((H-K+2P)/S+1)*((W-K+2P)/S+1) x D]
+    计算vae的隐变量分布与标准正态分布的KLDV，若大于阈值，则认为该区域为异常区域
+    返回：
+        anomaly: [((H-K+2P)/S+1)*((W-K+2P)/S+1)]
+        anomaly_score: [((H-K+2P)/S+1)*((W-K+2P)/S+1)]
+    """
+    with torch.no_grad():
+        # 计算KLD = 0.5 * sum(μ² + σ² - log(σ²) - 1)
+        # 其中 σ² = exp(log_var)
+        var = torch.exp(log_var)  # [N x D]
+        
+        # KLD = 0.5 * sum(μ² + σ² - log(σ²) - 1)
+        # 简化：KLD = 0.5 * sum(μ² + σ² - log_var - 1)
+        kld = 0.5 * torch.sum(mu.pow(2) + var - log_var - 1, dim=1)  # [N]
+        
+        # 异常分数就是KLD值
+        anomaly_score = kld
+        
+        # 如果KLD大于阈值，则认为该区域为异常
+        anomaly = (anomaly_score > threshold).int()
+        
+        return anomaly, anomaly_score
 
 
 def show_anomaly(anomaly, recon_loss_patch_level, image, threshold):
@@ -231,9 +275,9 @@ def create_comparison_image(original_image, recon_image_full, anomaly_image):
 
 def main(args):
     # 加载模型
-    model = VQVAE(3, LATENT_DIM, num_embeddings=512)
-    # model = VanillaVAE(3, LATENT_DIM)
-    model.load_state_dict(torch.load(args.model_path)["model_state_dict"])
+    # model = VQVAE(3, LATENT_DIM, num_embeddings=512)
+    model = VanillaVAE(3, LATENT_DIM)
+    model.load_state_dict(torch.load(args.model_path, weights_only=True)["model_state_dict"])
     model.eval()
     model.to(args.device)
     
@@ -245,39 +289,36 @@ def main(args):
     ]))
     dataloader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=4)
 
+    # 加载GMM
+    gmm = pickle.load(open(args.gmm_path, "rb"))
+    pca = pickle.load(open(args.pca_path, "rb"))
+
     # 创建输出目录
     os.makedirs(args.output_dir, exist_ok=True)
-
-    # 初始化编码向量的内存库
-    memory_bank = []
-    labels = []
     
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+    with torch.no_grad():
         for batch_idx, (image, meta) in enumerate(tqdm(dataloader, desc="Processing images")):
             image = image.to(args.device) # [1 x C x H x W]
             image_name = meta["image_name"][0]
 
             patched_image = patch(image, PATCH_SIZE, PATCH_STRIDE, PATCH_PADDING) # [((H-K+2P)/S+1)*((W-K+2P)/S+1) x C x K x K]
-            recon_image, quantized_encoding, _, vq_loss = model(patched_image)
-            # recon_image, z, _, mu, log_var = model(patched_image)
+            # recon_image, quantized_encoding, vq_loss = model(patched_image)
+            recon_image, z, mu, log_var = model(patched_image)
             # recon_image: [((H-K+2P)/S+1)*((W-K+2P)/S+1) x C x K x K]
-
-            print(quantized_encoding.shape)
-            raise ValueError("Stop here")
-
-            memory_bank.append(quantized_encoding)
-
             recon_image_full = concat_patches(recon_image)
             # recon_image_full: [1 x C x H x W]
             
             # 检测异常
-            anomaly, recon_loss, recon_loss_patch_level = detect_anomaly(recon_image, patched_image, args.threshold)
+            # anomaly, recon_loss, recon_loss_patch_level = detect_anomaly(recon_image, patched_image, args.threshold)
+            # anomaly, anomaly_score = detect_anomaly_gmm(mu, gmm, pca, args.threshold)
+            anomaly, anomaly_score = detect_anomaly_kldv(mu, log_var, args.threshold)
 
             # 保存结果
             if torch.any(anomaly):
                 output_path = os.path.join(args.output_dir, f"{image_name.split('.')[0]}_anomaly.jpg")
                 # 显示异常区域
-                image_with_anomaly = show_anomaly(anomaly, recon_loss_patch_level, image, args.threshold)
+                # image_with_anomaly = show_anomaly(anomaly, recon_loss_patch_level, image, args.threshold)
+                image_with_anomaly = show_anomaly(anomaly, anomaly_score, image, args.threshold)
                 # 创建并排对比图像
                 combined_image = create_comparison_image(image, recon_image_full, image_with_anomaly)
                 cv2.imwrite(output_path, combined_image)
@@ -286,6 +327,8 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="推理VAE模型")
     parser.add_argument("--model_path", type=str, default="vae.pt", help="模型保存的路径")
+    parser.add_argument("--gmm_path", type=str, default="gmm.pkl", help="GMM的路径")
+    parser.add_argument("--pca_path", type=str, default="pca.pkl", help="PCA的路径")
     parser.add_argument("--image_dir", type=str, default="images/test", help="测试集目录")
     parser.add_argument("--output_dir", type=str, default="images/test_results", help="输出目录")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="设备")
